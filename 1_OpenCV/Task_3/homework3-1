@@ -1,0 +1,349 @@
+#include <opencv2/opencv.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+using namespace cv;
+using namespace std;
+
+namespace {
+
+// ===================== 装甲板匹配参数 =====================
+constexpr double LEN_MIN = 5.0;            // 灯条长边最短像素
+constexpr double LENGTH_RATIO_MIN = 0.5;   // 两条灯条长度比下限
+constexpr double SIN_MAX = 0.6;            // 两灯条方向夹角正弦上限
+constexpr double COS_MAX = 0.6;            // 中心连线与灯条长边夹角 |cos| 上限
+constexpr double RATIO_MIN = 0.8;          // 灯条间距 / 灯条长度 下限
+constexpr double RATIO_MAX = 5.0;          // 灯条间距 / 灯条长度 上限
+constexpr double MIN_CONTOUR_AREA = 15.0;  // 灯条最小轮廓面积
+constexpr int MAX_CONTOURS = 1000;
+constexpr int MAX_ARMOR_PAIRS = 100000;
+
+// 蓝、红灯条 HSV 阈值（OpenCV 中 H 的范围为 0~179）
+// 红灯在 HSV 中跨越 0 点，需要同时匹配低段与高段。
+constexpr int S_MIN = 90;
+constexpr int V_MAX = 255;
+constexpr int BLUE_H_MIN = 90;
+constexpr int BLUE_H_MAX = 130;
+constexpr int BLUE_V_MIN = 200;
+constexpr int RED_H_LOW_MAX = 15;
+constexpr int RED_H_HIGH_MIN = 165;
+constexpr int RED_V_MIN = 140;
+
+// 预处理 ROI：只会用来筛选候选区域，取值必须不高于上面各颜色掩码的阈值。
+constexpr int ROI_V_MIN = RED_V_MIN; // 蓝、红两种颜色中较小的 V 下限
+constexpr int ROI_MARGIN = 8;         // 为形态学和轮廓保留安全边界
+constexpr int ROI_STRIPS = 8;         // BGR 粗筛按行分块并行
+constexpr int ROI_SAT_MARGIN = 2;     // S 粗筛留出舍入裕量
+constexpr double ARMOR_IOU_MERGE = 0.4; // 同一装甲板因灯条分裂产生的重复框合并阈值
+
+struct LightBar {
+  Point2f p[4]; // 归一化顺序：0 左上、1 左下、2 右下、3 右上
+};
+
+// 将旋转矩形的四个顶点归一化为：0 左上、1 左下、2 右下、3 右上
+static void normalizeRectPoints(const RotatedRect &r, Point2f pt[4]) {
+  Point2f q[4];
+  r.points(q);
+  sort(q, q + 4, [](const Point2f &a, const Point2f &b) {
+    return a.y < b.y || (a.y == b.y && a.x < b.x);
+  });
+  if (q[0].x > q[1].x) {
+    swap(q[0], q[1]);
+  }
+  if (q[2].x > q[3].x) {
+    swap(q[2], q[3]);
+  }
+  pt[0] = q[0];
+  pt[1] = q[2];
+  pt[2] = q[3];
+  pt[3] = q[1];
+}
+
+// 判断两根灯条是否构成装甲板，返回中心间距与较长灯条长度之比
+static double lightBarPairRatio(const LightBar &a, const LightBar &b) {
+  Point2f ea(0, 0), eb(0, 0);
+  double la = 0.0, lb = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    const Point2f v = a.p[(k + 1) % 4] - a.p[k];
+    const double len = norm(v);
+    if (len > la) {
+      la = len;
+      ea = v;
+    }
+  }
+  for (int k = 0; k < 4; ++k) {
+    const Point2f v = b.p[(k + 1) % 4] - b.p[k];
+    const double len = norm(v);
+    if (len > lb) {
+      lb = len;
+      eb = v;
+    }
+  }
+  if (la < LEN_MIN || lb < LEN_MIN) {
+    return -1.0;
+  }
+  if (min(la, lb) / max(la, lb) < LENGTH_RATIO_MIN) {
+    return -1.0;
+  }
+  ea *= static_cast<float>(1.0 / la);
+  eb *= static_cast<float>(1.0 / lb);
+  if (fabs(ea.x * eb.y - ea.y * eb.x) > SIN_MAX) {
+    return -1.0;
+  }
+
+  const Point2f ca = (a.p[0] + a.p[1] + a.p[2] + a.p[3]) * 0.25f;
+  const Point2f cb = (b.p[0] + b.p[1] + b.p[2] + b.p[3]) * 0.25f;
+  const Point2f cd = cb - ca;
+  const double cl = norm(cd);
+  if (cl < 1e-6) {
+    return -1.0;
+  }
+  const double c1 = fabs((cd.x * ea.x + cd.y * ea.y) / cl);
+  const double c2 = fabs((cd.x * eb.x + cd.y * eb.y) / cl);
+  if (max(c1, c2) > COS_MAX) {
+    return -1.0;
+  }
+  return cl / max(la, lb);
+}
+
+// 直接用 BGR 计算 V=max(B,G,R) 与饱和度，得到可能包含灯条的 ROI。
+// 后续的 HSV 转换、颜色筛选和形态学都只在 ROI 内完成。
+static Rect findColorRoi(const Mat &img) {
+  if (img.empty() || img.type() != CV_8UC3) {
+    return Rect();
+  }
+  const int strips = min(ROI_STRIPS, img.rows);
+  Rect partial[ROI_STRIPS];
+  parallel_for_(Range(0, strips), [&](const Range &range) {
+    for (int s = range.start; s < range.end; ++s) {
+      const int y0 = s * img.rows / strips;
+      const int y1 = (s + 1) * img.rows / strips;
+      int minX = img.cols;
+      int minY = img.rows;
+      int maxX = -1;
+      int maxY = -1;
+      for (int y = y0; y < y1; ++y) {
+        const Vec3b *row = img.ptr<Vec3b>(y);
+        for (int x = 0; x < img.cols; ++x) {
+          const uchar b = row[x][0];
+          const uchar g = row[x][1];
+          const uchar r = row[x][2];
+          const uchar v = max(b, max(g, r));
+          if (v < ROI_V_MIN) {
+            continue;
+          }
+          if (v == 0) {
+            continue;
+          }
+          const int diff = static_cast<int>(v) - min(b, min(g, r));
+          // S = 255*diff/v，留出 2 级裕量，确保不会漏掉 inRange 能通过的像素。
+          if (diff * 255 <
+              (S_MIN - ROI_SAT_MARGIN) * static_cast<int>(v)) {
+            continue;
+          }
+          minX = min(minX, x);
+          minY = min(minY, y);
+          maxX = max(maxX, x);
+          maxY = max(maxY, y);
+        }
+      }
+      if (maxX < minX) {
+        partial[s] = Rect();
+      } else {
+        partial[s] = Rect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+      }
+    }
+  });
+
+  int minX = img.cols;
+  int minY = img.rows;
+  int maxX = -1;
+  int maxY = -1;
+  for (int s = 0; s < strips; ++s) {
+    const Rect &r = partial[s];
+    if (r.width == 0) {
+      continue;
+    }
+    minX = min(minX, r.x);
+    minY = min(minY, r.y);
+    maxX = max(maxX, r.x + r.width - 1);
+    maxY = max(maxY, r.y + r.height - 1);
+  }
+  if (maxX < minX) {
+    return Rect();
+  }
+  const Rect bounds(0, 0, img.cols, img.rows);
+  const Rect candidate(minX, minY, maxX - minX + 1, maxY - minY + 1);
+  return Rect(candidate.x - ROI_MARGIN, candidate.y - ROI_MARGIN,
+              candidate.width + 2 * ROI_MARGIN,
+              candidate.height + 2 * ROI_MARGIN) &
+         bounds;
+}
+
+// 从 ROI 的 HSV 图像中提取某一颜色的灯条
+static vector<LightBar> extractLightBars(const Mat &hsvRoi, bool blue) {
+  Mat mask;
+  if (blue) {
+    inRange(hsvRoi, Scalar(BLUE_H_MIN, S_MIN, BLUE_V_MIN),
+            Scalar(BLUE_H_MAX, 255, V_MAX), mask);
+  } else {
+    Mat redLow, redHigh, redMask;
+    inRange(hsvRoi, Scalar(0, S_MIN, RED_V_MIN),
+            Scalar(RED_H_LOW_MAX, 255, V_MAX), redLow);
+    inRange(hsvRoi, Scalar(RED_H_HIGH_MIN, S_MIN, RED_V_MIN),
+            Scalar(179, 255, V_MAX), redHigh);
+    bitwise_or(redLow, redHigh, redMask);
+    mask = redMask;
+  }
+
+  static const Mat closeKernel =
+      getStructuringElement(MORPH_ELLIPSE, Size(5, 5));
+  static const Mat openKernel =
+      getStructuringElement(MORPH_ELLIPSE, Size(3, 3));
+
+  // 闭运算连接灯条边缘缺口，再实心填充外轮廓
+  morphologyEx(mask, mask, MORPH_CLOSE, closeKernel);
+  vector<vector<Point>> rawContours;
+  findContours(mask, rawContours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+  mask.setTo(Scalar(0));
+  for (size_t i = 0; i < rawContours.size(); ++i) {
+    if (contourArea(rawContours[i]) >= MIN_CONTOUR_AREA) {
+      drawContours(mask, rawContours, static_cast<int>(i), Scalar(255),
+                   FILLED);
+    }
+  }
+
+  // 开运算滤除细小噪点
+  morphologyEx(mask, mask, MORPH_OPEN, openKernel);
+  findContours(mask, rawContours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+  vector<LightBar> bars;
+  for (const auto &contour : rawContours) {
+    if (contourArea(contour) < MIN_CONTOUR_AREA) {
+      continue;
+    }
+    if (bars.size() >= MAX_CONTOURS) {
+      break;
+    }
+    LightBar bar;
+    normalizeRectPoints(minAreaRect(contour), bar.p);
+    bars.push_back(bar);
+  }
+  return bars;
+}
+
+static double armorArea(const array<Point2f, 4> &q) {
+  double area = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    const Point2f &a = q[i];
+    const Point2f &b = q[(i + 1) % 4];
+    area += static_cast<double>(a.x) * b.y -
+            static_cast<double>(a.y) * b.x;
+  }
+  return fabs(area) * 0.5;
+}
+
+// 计算两个装甲板四边形的重叠率；用于合并同一灯条分裂造成的重复检测
+static double armorIoU(const array<Point2f, 4> &a,
+                       const array<Point2f, 4> &b) {
+  vector<Point2f> pa(a.begin(), a.end());
+  vector<Point2f> pb(b.begin(), b.end());
+  vector<Point2f> ha, hb, inter;
+  convexHull(pa, ha);
+  convexHull(pb, hb);
+  const double areaA = armorArea(a);
+  const double areaB = armorArea(b);
+  if (areaA <= 0.0 || areaB <= 0.0) {
+    return 0.0;
+  }
+  const double interArea = intersectConvexConvex(ha, hb, inter);
+  if (interArea <= 0.0) {
+    return 0.0;
+  }
+  return interArea / (areaA + areaB - interArea);
+}
+
+// 对一组同色灯条进行配对，把装甲板四角点按“左上、左下、右下、右上”加入结果
+static void appendArmors(const vector<LightBar> &bars, const Point &offset,
+                         vector<vector<Point2i>> &result) {
+  vector<array<Point2f, 4>> armors;
+  const int cntNum = min(static_cast<int>(bars.size()), MAX_CONTOURS);
+
+  int pairCount = 0;
+  for (int i = 0; i < cntNum; ++i) {
+    for (int j = i + 1; j < cntNum; ++j) {
+      const double ratio = lightBarPairRatio(bars[i], bars[j]);
+      if (!(ratio > RATIO_MIN && ratio < RATIO_MAX)) {
+        continue;
+      }
+      if (pairCount >= MAX_ARMOR_PAIRS) {
+        break;
+      }
+      ++pairCount;
+
+      const double ci =
+          (bars[i].p[0].x + bars[i].p[1].x + bars[i].p[2].x + bars[i].p[3].x);
+      const double cj =
+          (bars[j].p[0].x + bars[j].p[1].x + bars[j].p[2].x + bars[j].p[3].x);
+      const int li = ci <= cj ? i : j;
+      const int ri = ci <= cj ? j : i;
+      const LightBar &L = bars[li];
+      const LightBar &R = bars[ri];
+
+      const Point2f leftUp = (L.p[0] + L.p[3]) * 0.5f;
+      const Point2f leftDown = (L.p[1] + L.p[2]) * 0.5f;
+      const Point2f rightUp = (R.p[0] + R.p[3]) * 0.5f;
+      const Point2f rightDown = (R.p[1] + R.p[2]) * 0.5f;
+      const std::array<Point2f, 4> armor = {leftUp, leftDown, rightDown,
+                                            rightUp};
+
+      bool duplicate = false;
+      for (const auto &old : armors) {
+        if (armorIoU(old, armor) > ARMOR_IOU_MERGE) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        armors.push_back(armor);
+      }
+    }
+  }
+
+  for (const auto &armor : armors) {
+    vector<Point2i> quad;
+    quad.reserve(4);
+    for (const auto &p : armor) {
+      quad.emplace_back(cvRound(p.x + offset.x), cvRound(p.y + offset.y));
+    }
+    result.push_back(std::move(quad));
+  }
+}
+} // namespace
+
+// Task_3 评测接口：输入 BGR 图像，返回所有装甲板的四个顶点。
+// 每个装甲板顶点顺序为：左上、左下、右下、右上；无检测时返回空数组。
+vector<vector<Point2i>> Detect(const Mat &bgr) {
+  vector<vector<Point2i>> result;
+  if (bgr.empty() || bgr.type() != CV_8UC3) {
+    return result;
+  }
+  const Rect roi = findColorRoi(bgr);
+  if (roi.empty()) {
+    return result;
+  }
+
+  Mat hsvRoi;
+  cvtColor(bgr(roi), hsvRoi, COLOR_BGR2HSV);
+  appendArmors(extractLightBars(hsvRoi, true), roi.tl(), result);
+  appendArmors(extractLightBars(hsvRoi, false), roi.tl(), result);
+  return result;
+}
+
+/*
+编译为动态库示例：
+g++ -std=c++17 -O2 -fPIC -shared -x c++ homework3-1 \
+    $(pkg-config --cflags --libs opencv4) -o libarmor_detector_impl.so
+*/
